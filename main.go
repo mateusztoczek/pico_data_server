@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 )
 
-const httpPort = ":8090"
+const httpAddr = ":8090"
+const udpAddr = ":40001"
 
 func hello(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
@@ -53,15 +55,54 @@ func headers(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func main() {
-
+func runHTTPServer() {
 	http.HandleFunc("/hello", hello)
 	http.HandleFunc("/measurement", measurement)
 	http.HandleFunc("/headers", headers)
 
-	log.Printf("HTTP server listening on %s\n", httpPort)
+	log.Printf("HTTP server listening on %s\n", httpAddr)
 
-	if err := http.ListenAndServe(httpPort, nil); err != nil {
+	if err := http.ListenAndServe(httpAddr, nil); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func runUDPDiscoveryServer() {
+	addr, err := net.ResolveUDPAddr("udp", udpAddr)
+	if err != nil {
+		log.Fatalf("UDP resolve error: %v", err)
+	}
+
+	conn, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		log.Fatalf("UDP listen error: %v", err)
+	}
+	defer conn.Close()
+
+	log.Printf("UDP discovery listening on %s\n", udpAddr)
+
+	buffer := make([]byte, 1024)
+
+	for {
+		n, clientAddr, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			log.Printf("UDP read error: %v", err)
+			continue
+		}
+
+		message := string(buffer[:n])
+		log.Printf("UDP from %s: %s\n", clientAddr, message)
+
+		response := "CONFIG freezer_sensor_v1 device_id=freezer-test-001 server_ip=192.168.1.100 server_port=8090 http_path=/measurement interval_s=10"
+
+		_, err = conn.WriteToUDP([]byte(response), clientAddr)
+		if err != nil {
+			log.Printf("UDP write error: %v", err)
+		}
+	}
+}
+
+func main() {
+	go runUDPDiscoveryServer()
+	runHTTPServer()
 }
