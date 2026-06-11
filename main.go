@@ -6,10 +6,68 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 )
 
 const httpAddr = ":8090"
-const udpAddr = ":40001"
+const udpAddr = "0.0.0.0:40001"
+
+type DeviceInfo struct {
+	MAC        string
+	DeviceID   string
+	Firmware   string
+	Hardware   string
+	RemoteAddr string
+}
+
+var (
+	devicesMu sync.Mutex
+	devices   = make(map[string]DeviceInfo)
+)
+
+func parseRequest(msg string) map[string]string {
+	result := make(map[string]string)
+
+	msgParts := strings.Fields(msg)
+	for _, part := range msgParts {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		result[key] = value
+	}
+
+	return result
+}
+
+func rememberDevice(message string, clientAddr *net.UDPAddr) DeviceInfo {
+	values := parseRequest(message)
+
+	mac := values["mac"]
+	if mac == "" {
+		mac = "unknown"
+	}
+
+	deviceID := "freezer-test-001"
+
+	device := DeviceInfo{
+		MAC:        mac,
+		DeviceID:   deviceID,
+		Firmware:   values["fw"],
+		Hardware:   values["hw"],
+		RemoteAddr: clientAddr.String(),
+	}
+
+	devicesMu.Lock()
+	devices[mac] = device
+	devicesMu.Unlock()
+
+	log.Printf("Device remembered: mac=%s device_id=%s fw=%s hw=%s remote=%s\n", device.MAC, device.DeviceID,
+		device.Firmware, device.Hardware, device.RemoteAddr)
+
+	return device
+}
 
 func hello(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
@@ -67,6 +125,28 @@ func runHTTPServer() {
 	}
 }
 
+func handleDiscovery(msg string, clientAddr *net.UDPAddr) (string, bool) {
+	if !strings.HasPrefix(msg, "DISCOVER ") {
+		return "", false
+	}
+
+	if !strings.Contains(msg, "freezer_sensor_v1") {
+		return "", false
+	}
+
+	device := rememberDevice(msg, clientAddr)
+	resp := buildDiscoveryResponse(device)
+
+	return resp, true
+}
+
+func buildDiscoveryResponse(device DeviceInfo) string {
+	return fmt.Sprintf(
+		"CONFIG freezer_sensor_v1 device_id=%s server_ip=192.168.1.100 server_port=8090 http_path=/measurement interval_s=10",
+		device.DeviceID,
+	)
+}
+
 func runUDPDiscoveryServer() {
 	addr, err := net.ResolveUDPAddr("udp", udpAddr)
 	if err != nil {
@@ -93,12 +173,18 @@ func runUDPDiscoveryServer() {
 		message := string(buffer[:n])
 		log.Printf("UDP from %s: %s\n", clientAddr, message)
 
-		response := "CONFIG freezer_sensor_v1 device_id=freezer-test-001 server_ip=192.168.1.100 server_port=8090 http_path=/measurement interval_s=10"
+		response, ok := handleDiscovery(message, clientAddr)
+		if !ok {
+			continue
+		}
 
-		_, err = conn.WriteToUDP([]byte(response), clientAddr)
+		written, err := conn.WriteToUDP([]byte(response), clientAddr)
 		if err != nil {
 			log.Printf("UDP write error: %v", err)
+			continue
 		}
+
+		log.Printf("UDP response sent to %s, bytes=%d\n", clientAddr, written)
 	}
 }
 
